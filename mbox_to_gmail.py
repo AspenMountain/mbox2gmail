@@ -89,27 +89,43 @@ _SYSTEM_LABELS: dict[str, str] = {
 
 
 class LabelCache:
-    """Lazy-loads user-defined label name → ID mappings from the Gmail API."""
+    """Lazy-loads user label name→ID and ID set from the Gmail API."""
 
     def __init__(self, service):
         self._service = service
-        self._user_labels: dict[str, str] | None = None
+        self._name_to_id: dict[str, str] | None = None
+        self._valid_ids: set[str] | None = None
 
     def _ensure_loaded(self):
-        if self._user_labels is not None:
+        if self._name_to_id is not None:
             return
         resp = self._service.users().labels().list(userId="me").execute()
-        self._user_labels = {
-            lbl["name"].lower(): lbl["id"]
-            for lbl in resp.get("labels", [])
-        }
+        labels = resp.get("labels", [])
+        self._name_to_id = {lbl["name"].lower(): lbl["id"] for lbl in labels}
+        self._valid_ids  = {lbl["id"] for lbl in labels}
 
     def resolve(self, name: str) -> str | None:
-        key = name.strip().lower()
+        # IMAP-exported MBOXes prefix nested labels with [Gmail]/ — strip it.
+        name = name.strip()
+        if name.startswith("[Gmail]/"):
+            name = name[len("[Gmail]/"):]
+        key = name.lower()
+
         if key in _SYSTEM_LABELS:
             return _SYSTEM_LABELS[key]
+
         self._ensure_loaded()
-        return self._user_labels.get(key)
+
+        # Try display name first.
+        if key in self._name_to_id:
+            return self._name_to_id[key]
+
+        # Takeout sometimes writes the raw label ID (e.g. "Label_33") instead of
+        # the display name.  If it's a valid ID, pass it through directly.
+        if name in self._valid_ids:
+            return name
+
+        return None
 
 
 def parse_gmail_labels(msg) -> list[str]:
