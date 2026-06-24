@@ -20,6 +20,9 @@ Usage:
     # Upload to Gmail (opens browser for OAuth on first run)
     python mbox_to_gmail.py --mbox archive.mbox
 
+    # Preserve X-Gmail-Labels from the MBOX (e.g. Starred, Category Updates)
+    python mbox_to_gmail.py --mbox archive.mbox --apply-labels
+
     # Adjust date range or credentials path
     python mbox_to_gmail.py --mbox archive.mbox \\
         --after 2026-03-30 --before 2026-05-14 \\
@@ -41,8 +44,63 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-# Minimal scope: insert messages without reading existing mail
-SCOPES = ["https://www.googleapis.com/auth/gmail.insert"]
+# gmail.insert  – write messages without reading existing mail
+# gmail.labels  – read label list (needed to resolve X-Gmail-Labels names → IDs)
+SCOPES = [
+    "https://www.googleapis.com/auth/gmail.insert",
+    "https://www.googleapis.com/auth/gmail.labels",
+]
+
+# Gmail system-label names as they appear in X-Gmail-Labels → stable API label IDs.
+# "All Mail" is implicit for every message and is not a passable labelId.
+_SYSTEM_LABELS: dict[str, str] = {
+    "inbox":               "INBOX",
+    "starred":             "STARRED",
+    "important":           "IMPORTANT",
+    "sent":                "SENT",
+    "sent mail":           "SENT",
+    "trash":               "TRASH",
+    "spam":                "SPAM",
+    "draft":               "DRAFT",
+    "unread":              "UNREAD",
+    "category personal":   "CATEGORY_PERSONAL",
+    "category social":     "CATEGORY_SOCIAL",
+    "category promotions": "CATEGORY_PROMOTIONS",
+    "category updates":    "CATEGORY_UPDATES",
+    "category forums":     "CATEGORY_FORUMS",
+}
+
+
+class LabelCache:
+    """Lazy-loads user-defined label name → ID mappings from the Gmail API."""
+
+    def __init__(self, service):
+        self._service = service
+        self._user_labels: dict[str, str] | None = None
+
+    def _ensure_loaded(self):
+        if self._user_labels is not None:
+            return
+        resp = self._service.users().labels().list(userId="me").execute()
+        self._user_labels = {
+            lbl["name"].lower(): lbl["id"]
+            for lbl in resp.get("labels", [])
+        }
+
+    def resolve(self, name: str) -> str | None:
+        key = name.strip().lower()
+        if key in _SYSTEM_LABELS:
+            return _SYSTEM_LABELS[key]
+        self._ensure_loaded()
+        return self._user_labels.get(key)
+
+
+def parse_gmail_labels(msg) -> list[str]:
+    """Return the comma-separated values from X-Gmail-Labels, stripped."""
+    raw = msg.get("X-Gmail-Labels", "")
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
 
 
 def get_credentials(credentials_file: str, token_file: str) -> Credentials:
@@ -77,14 +135,17 @@ def in_range(dt: datetime | None, after: datetime, before: datetime) -> bool:
     return dt is not None and after < dt < before
 
 
-def insert_message(service, raw_bytes: bytes) -> str:
+def insert_message(service, raw_bytes: bytes, label_ids: list[str]) -> str:
     encoded = base64.urlsafe_b64encode(raw_bytes).decode()
+    body: dict = {"raw": encoded}
+    if label_ids:
+        body["labelIds"] = label_ids
     result = (
         service.users()
         .messages()
         .insert(
             userId="me",
-            body={"raw": encoded},
+            body=body,
             # Preserve original send date rather than import timestamp
             internalDateSource="dateHeader",
         )
@@ -121,6 +182,14 @@ def main():
         help="Cached OAuth token file (default: token.json, created on first run)",
     )
     parser.add_argument(
+        "--apply-labels",
+        action="store_true",
+        help=(
+            "Parse X-Gmail-Labels headers and apply them as Gmail labels. "
+            "NOTE: messages labelled Trash will be inserted into Trash."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="List matching messages without uploading anything",
@@ -145,7 +214,6 @@ def main():
     except FileNotFoundError:
         sys.exit(f"ERROR: file not found: {args.mbox}")
 
-    # Scan and collect matching messages
     matched: list[tuple[mailbox.mboxMessage, datetime]] = []
     skipped_no_date = 0
     for msg in mbox:
@@ -156,7 +224,6 @@ def main():
         if in_range(dt, after_dt, before_dt):
             matched.append((msg, dt))
 
-    total = len(list(mbox.keys())) if not matched else None  # avoid double iteration cost
     print(
         f"Found {len(matched)} messages in range"
         + (f"  ({skipped_no_date} skipped — no parseable Date header)" if skipped_no_date else "")
@@ -165,15 +232,15 @@ def main():
     if not matched:
         return
 
-    # Always show a preview table
-    col = "{:<12}  {:<45}  {}"
+    col = "{:<12}  {:<45}  {:<50}  {}"
     print()
-    print(col.format("Date", "From", "Subject"))
-    print("-" * 100)
+    print(col.format("Date", "From", "Subject", "X-Gmail-Labels"))
+    print("-" * 120)
     for msg, dt in matched:
-        frm  = (msg.get("From",    "") or "")[:45]
-        subj = (msg.get("Subject", "") or "")[:60]
-        print(col.format(str(dt.date()), frm, subj))
+        frm    = (msg.get("From",           "") or "")[:45]
+        subj   = (msg.get("Subject",        "") or "")[:50]
+        labels = (msg.get("X-Gmail-Labels", "") or "")[:40]
+        print(col.format(str(dt.date()), frm, subj, labels))
     print()
 
     if args.dry_run:
@@ -182,17 +249,34 @@ def main():
 
     creds = get_credentials(args.credentials, args.token)
     service = build("gmail", "v1", credentials=creds)
+    label_cache = LabelCache(service) if args.apply_labels else None
 
     ok = err = 0
+    unresolved_warned: set[str] = set()
+
     for i, (msg, dt) in enumerate(matched, 1):
+        label_ids: list[str] = []
+        if label_cache is not None:
+            for name in parse_gmail_labels(msg):
+                lid = label_cache.resolve(name)
+                if lid:
+                    label_ids.append(lid)
+                elif name not in unresolved_warned:
+                    print(f"  WARNING: label {name!r} not found in Gmail — skipped", file=sys.stderr)
+                    unresolved_warned.add(name)
+
         raw = msg.as_bytes()
         try:
-            msg_id = insert_message(service, raw)
-            print(f"[{i:>{len(str(len(matched)))}}/{len(matched)}] {dt.date()}  inserted → {msg_id}")
+            msg_id = insert_message(service, raw, label_ids)
+            label_note = f"  labels={label_ids}" if label_ids else ""
+            print(f"[{i:>{len(str(len(matched)))}}/{len(matched)}] {dt.date()}  inserted → {msg_id}{label_note}")
             ok += 1
         except HttpError as e:
             subj = msg.get("Subject", "")
-            print(f"[{i}/{len(matched)}] ERROR ({e.status_code}): {e.reason}  subject={subj!r}", file=sys.stderr)
+            print(
+                f"[{i}/{len(matched)}] ERROR ({e.status_code}): {e.reason}  subject={subj!r}",
+                file=sys.stderr,
+            )
             err += 1
         if args.delay > 0 and i < len(matched):
             time.sleep(args.delay)
