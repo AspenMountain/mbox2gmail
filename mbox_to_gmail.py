@@ -6,19 +6,35 @@ into a Gmail account's All Mail archive via the Gmail API.
 Dependencies:
     pip install google-auth-oauthlib google-api-python-client
 
-One-time Google Cloud setup (needed before first run):
+── Personal / OAuth flow ──────────────────────────────────────────────────────
+One-time Google Cloud setup:
     1. Go to https://console.cloud.google.com/ → create or select a project
     2. APIs & Services → Enable APIs → enable "Gmail API"
     3. APIs & Services → Credentials → Create Credentials → OAuth client ID
        → Application type: Desktop app → download JSON → save as credentials.json
     4. APIs & Services → OAuth consent screen → add your Gmail address as a test user
 
+── Workspace admin / Service Account + DWD ────────────────────────────────────
+One-time setup (no browser flow ever needed):
+    1. Google Cloud Console → IAM & Admin → Service Accounts → create one
+       → Keys → Add Key → JSON → save as sa-key.json
+    2. Note the service account's OAuth2 client ID (numeric, on the SA detail page)
+    3. Google Workspace Admin Console → Security → Access and data controls
+       → API controls → Manage domain-wide delegation → Add new
+       → paste the client ID, add scopes:
+           https://www.googleapis.com/auth/gmail.insert
+           https://www.googleapis.com/auth/gmail.labels
+
 Usage:
     # Preview matching messages without uploading
     python mbox_to_gmail.py --mbox archive.mbox --dry-run
 
-    # Upload to Gmail (opens browser for OAuth on first run)
+    # Upload using OAuth (opens browser on first run)
     python mbox_to_gmail.py --mbox archive.mbox
+
+    # Upload as Workspace admin acting on behalf of another user (no browser flow)
+    python mbox_to_gmail.py --mbox archive.mbox \\
+        --service-account sa-key.json --impersonate user@yourdomain.com
 
     # Preserve X-Gmail-Labels from the MBOX (e.g. Starred, Category Updates)
     python mbox_to_gmail.py --mbox archive.mbox --apply-labels
@@ -39,6 +55,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from google.auth.transport.requests import Request
+from google.oauth2 import service_account as _sa
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
@@ -118,6 +135,16 @@ def get_credentials(credentials_file: str, token_file: str) -> Credentials:
     return creds
 
 
+def get_service_account_credentials(key_file: str, impersonate: str):
+    # subject= is what activates domain-wide delegation; without it the SA
+    # would try to act as itself, which has no Gmail mailbox.
+    return _sa.Credentials.from_service_account_file(
+        key_file,
+        scopes=SCOPES,
+        subject=impersonate,
+    )
+
+
 def parse_date(msg) -> datetime | None:
     date_str = msg.get("Date")
     if not date_str:
@@ -172,6 +199,16 @@ def main():
         help="Exclusive upper bound (default: 2026-05-14)",
     )
     parser.add_argument(
+        "--service-account",
+        metavar="KEY_FILE",
+        help="Service account key JSON for Workspace domain-wide delegation (requires --impersonate)",
+    )
+    parser.add_argument(
+        "--impersonate",
+        metavar="USER_EMAIL",
+        help="Workspace user to act on behalf of (requires --service-account)",
+    )
+    parser.add_argument(
         "--credentials",
         default="credentials.json",
         help="OAuth client secrets JSON (default: credentials.json)",
@@ -202,6 +239,9 @@ def main():
         help="Pause between API calls to stay under rate limits (default: 0.1s)",
     )
     args = parser.parse_args()
+
+    if bool(args.service_account) != bool(args.impersonate):
+        parser.error("--service-account and --impersonate must be used together")
 
     after_dt = datetime.fromisoformat(args.after).replace(tzinfo=timezone.utc)
     before_dt = datetime.fromisoformat(args.before).replace(tzinfo=timezone.utc)
@@ -247,7 +287,11 @@ def main():
         print("Dry run — nothing uploaded.")
         return
 
-    creds = get_credentials(args.credentials, args.token)
+    if args.service_account:
+        print(f"Auth: service account → impersonating {args.impersonate}")
+        creds = get_service_account_credentials(args.service_account, args.impersonate)
+    else:
+        creds = get_credentials(args.credentials, args.token)
     service = build("gmail", "v1", credentials=creds)
     label_cache = LabelCache(service) if args.apply_labels else None
 

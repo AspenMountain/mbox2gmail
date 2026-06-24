@@ -14,10 +14,12 @@ pip install google-auth-oauthlib google-api-python-client
 pip install -r requirements.txt
 ```
 
-## Google Cloud setup (one-time)
+## Setup
+
+### Option A — Personal / OAuth (single user, any Gmail account)
 
 1. Open [console.cloud.google.com](https://console.cloud.google.com) and create or select a project.
-2. **APIs & Services → Enable APIs** → search for and enable **Gmail API**.
+2. **APIs & Services → Enable APIs** → enable **Gmail API**.
 3. **APIs & Services → Credentials → Create Credentials → OAuth client ID**
    - Application type: **Desktop app**
    - Download the JSON and save it as `credentials.json` beside the script.
@@ -25,7 +27,31 @@ pip install -r requirements.txt
    you'll be importing into.
 
 The OAuth flow opens a browser window on the first run and caches the token in
-`token.json` for subsequent runs.
+`token.json` for subsequent runs. To import for a second user, pass a different
+`--token` path so each user has their own cached token.
+
+### Option B — Workspace admin / Service Account + Domain-Wide Delegation
+
+Use this when you are a Google Workspace admin and need to import mail on behalf of
+users in your domain — no browser flow required for any user.
+
+**Google Cloud Console:**
+
+1. Create or select a project and enable the **Gmail API** (same as above).
+2. **IAM & Admin → Service Accounts → Create Service Account**.
+   - After creation, open the SA → **Keys → Add Key → JSON** → save as `sa-key.json`.
+   - Note the **OAuth2 Client ID** shown on the SA detail page (a long integer).
+
+**Google Workspace Admin Console** (`admin.google.com`):
+
+3. **Security → Access and data controls → API controls → Manage Domain-Wide Delegation → Add new**.
+   - Client ID: paste the numeric OAuth2 client ID from step 2.
+   - OAuth scopes (one per line):
+     ```
+     https://www.googleapis.com/auth/gmail.insert
+     https://www.googleapis.com/auth/gmail.labels
+     ```
+4. Save. Propagation can take a few minutes.
 
 ## Usage
 
@@ -33,8 +59,12 @@ The OAuth flow opens a browser window on the first run and caches the token in
 # Preview matched messages without uploading (safe to run first)
 python mbox_to_gmail.py --mbox archive.mbox --dry-run
 
-# Upload with default date range (2026-03-30 < date < 2026-05-14)
+# Upload using OAuth (opens browser on first run)
 python mbox_to_gmail.py --mbox archive.mbox
+
+# Upload as Workspace admin acting on behalf of another user
+python mbox_to_gmail.py --mbox archive.mbox \
+    --service-account sa-key.json --impersonate user@yourdomain.com
 
 # Custom date range
 python mbox_to_gmail.py --mbox archive.mbox --after 2025-01-01 --before 2025-06-01
@@ -84,14 +114,23 @@ operation. Check the dry-run preview table first.
 
 User-defined labels are resolved by exact name (case-insensitive) via a live API call.
 
-## OAuth scopes
+## Authentication
 
-| Scope                                              | When used              |
-|----------------------------------------------------|------------------------|
-| `https://www.googleapis.com/auth/gmail.insert`     | Always                 |
-| `https://www.googleapis.com/auth/gmail.labels`     | Always (read-only; needed to resolve user label names) |
+| Situation | Flags to use | Browser flow? |
+|---|---|---|
+| Your own Gmail / single user | *(none — OAuth default)* | Once per user |
+| Workspace admin, any domain user | `--service-account` + `--impersonate` | Never |
 
-These are the minimum required scopes. The script cannot read, modify, or delete any
+`--service-account` and `--impersonate` must always be used together.
+
+### OAuth scopes required
+
+| Scope | Purpose |
+|---|---|
+| `gmail.insert` | Write messages into the mailbox |
+| `gmail.labels` | Read label list to resolve `X-Gmail-Labels` names |
+
+These are the minimum required scopes. The script cannot read, modify, or delete
 existing messages.
 
 If you previously ran the script before `gmail.labels` was added, delete `token.json`
@@ -99,16 +138,18 @@ and re-authenticate.
 
 ## Options
 
-| Flag              | Default          | Description                                              |
-|-------------------|------------------|----------------------------------------------------------|
-| `--mbox`          | *(required)*     | Path to the `.mbox` file                                 |
-| `--after`         | `2026-03-30`     | Exclusive lower date bound (`YYYY-MM-DD`)                |
-| `--before`        | `2026-05-14`     | Exclusive upper date bound (`YYYY-MM-DD`)                |
-| `--credentials`   | `credentials.json` | OAuth client secrets downloaded from Google Cloud      |
-| `--token`         | `token.json`     | Cached OAuth token (created on first run)                |
-| `--apply-labels`  | off              | Parse and apply `X-Gmail-Labels` from each message       |
-| `--dry-run`       | off              | Print the match table without uploading anything         |
-| `--delay`         | `0.1`            | Seconds to sleep between API calls (rate-limit headroom) |
+| Flag                | Default            | Description                                                      |
+|---------------------|--------------------|------------------------------------------------------------------|
+| `--mbox`            | *(required)*       | Path to the `.mbox` file                                         |
+| `--after`           | `2026-03-30`       | Exclusive lower date bound (`YYYY-MM-DD`)                        |
+| `--before`          | `2026-05-14`       | Exclusive upper date bound (`YYYY-MM-DD`)                        |
+| `--service-account` | —                  | Service account key JSON for Workspace DWD                       |
+| `--impersonate`     | —                  | Workspace user email to act on behalf of                         |
+| `--credentials`     | `credentials.json` | OAuth client secrets (OAuth path only)                           |
+| `--token`           | `token.json`       | Cached OAuth token, created on first run (OAuth path only)       |
+| `--apply-labels`    | off                | Parse and apply `X-Gmail-Labels` from each message               |
+| `--dry-run`         | off                | Print the match table without uploading anything                 |
+| `--delay`           | `0.1`              | Seconds to sleep between API calls (rate-limit headroom)         |
 
 ## How it works
 
